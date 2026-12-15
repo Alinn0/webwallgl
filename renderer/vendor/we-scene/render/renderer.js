@@ -291,6 +291,19 @@ export function layerCompositeBlendMode(colorBlendMode, materialBlending) {
  *
  * 纯函数，verify-fx-chain-clear 直接跑数值回归。
  */
+const NEUTRAL_RGB = [1, 1, 1] // 不应用图层 color 染色时的中性白 RGB
+
+/**
+ * 返回图层参与底图着色的有效 RGB 乘色。
+ * 当图层材质为官方 `genericimage*` v1（无 `version >= 2`，`ignoreLayerColor` 为 true）时返回中性白 `[1, 1, 1]`。
+ * @param {{ color?: number[], ignoreLayerColor?: boolean } | null} layer 场景图层对象。
+ * @returns {[number, number, number]} 有效的 `[r, g, b]` 颜色数组。
+ */
+export function effectiveLayerColor(layer) {
+  if (!layer || layer.ignoreLayerColor || !Array.isArray(layer.color)) return NEUTRAL_RGB // 忽略层色或缺少颜色数组时返回中性白
+  return [layer.color[0] ?? 1, layer.color[1] ?? 1, layer.color[2] ?? 1] // 返回图层自身 RGB 颜色分量
+}
+
 export function effectPassNeedsClear(hasTarget, blendMode, targetIsPong, firstPongWrite) {
   if (hasTarget) return false
   if (targetIsPong && firstPongWrite) return true
@@ -4943,11 +4956,12 @@ export function createRenderer(canvas, opts = {}) {
     // 0.3 灰被 color4 与 shader 各乘一次（0.94²≈0.88 偏暗）；非 LIGHTING 层
     // shader 不读该 uniform（#if LIGHTING=0），ambient 仍在 color4 侧应用。
     const amb = layer.lightingEnabled ? [1, 1, 1] : layerColorAmbient(layer.lightingEnabled, sceneAmbient)
+    const baseRgb = effectiveLayerColor(layer) // 解析有效底图乘色（genericimage* v1 忽略图层 color 返回中性白）
     const color4 = [
-      layer.color[0] * layer.brightness * amb[0],
-      layer.color[1] * layer.brightness * amb[1],
-      layer.color[2] * layer.brightness * amb[2],
-      layer.alpha,
+      baseRgb[0] * layer.brightness * amb[0], // 计算 R 通道最终乘色
+      baseRgb[1] * layer.brightness * amb[1], // 计算 G 通道最终乘色
+      baseRgb[2] * layer.brightness * amb[2], // 计算 B 通道最终乘色
+      layer.alpha, // 保持图层透明度
     ]
     // [we-scene patch] 后处理关档：效果列表置空，落入下方既有的「无效果直接
     // 合成」路径（基础层照常绘制，效果链整体直通）。
