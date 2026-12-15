@@ -4884,6 +4884,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
                 // 护栏就是这么被吞掉的：verify-mdl-depth 断言的是两侧的源码文本，
                 // 抓不到这中间的转发断点）。接线断言见 verify-mdl-depth 的 F50 节。
                 meshBlending: (layer as any).meshBlending || null,
+                blending: o.blending || null, // 透传 drawPuppetDirect 解析出的图层混合模式（如 additive）给 mdlRenderer.draw
                 skybox: !!layer.isSkybox,
                 // [we-scene patch 2026-09-28] 场景光照 + 法线矩阵（只在网格带法线时生效）。
                 // [we-scene patch 2026-10-09] layerLight = 场景灯 ?? 编辑器导入网格的默认主光
