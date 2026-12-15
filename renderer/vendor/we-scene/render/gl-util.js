@@ -233,42 +233,51 @@ export function makeTexture(gl, rgba, width, height, bitmap = null, opts = null)
   return tex
 }
 
+/**
+ * 创建并上传 2D 纹理（RGBA / RG8 / ImageBitmap），按需生成 mipmap 链。
+ * @param {WebGL2RenderingContext} gl WebGL2 上下文。
+ * @param {Array<{ width: number, height: number, rgba?: Uint8Array, bitmap?: ImageBitmap }>} levels 纹理层级数组（使用第 0 级作为基础级）。
+ * @param {boolean} [rg88=false] 是否按 RG88 双通道格式上传。
+ * @param {{ wrap?: string, mipmap?: boolean } | null} [opts=null] 采样选项：wrap 指定环绕模式，mipmap 为 false 时禁用 mipmap 生成并改用 LINEAR 过滤。
+ * @returns {WebGLTexture} 创建完成的 WebGL 纹理对象。
+ */
 export function makeTextureMip(gl, levels, rg88 = false, opts = null) {
-  const tex = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, tex)
+  const tex = gl.createTexture() // 创建新的 WebGL 纹理句柄
+  gl.bindTexture(gl.TEXTURE_2D, tex) // 绑定纹理以便设置采样参数并上传像素
   // [we-scene patch] 环绕模式与 makeTexture 对齐：系统内置 util 贴图（噪声/云场）
   // 被效果链用无界 uv 采样，必须 REPEAT（system-textures.js 注册端统一传 repeat）
-  const wrap = opts && opts.wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  const wrap = opts && opts.wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE // 按选项选择环绕模式，默认贴边裁剪
+  const useMipmap = !(opts && opts.mipmap === false) // 默认生成 mipmap；显式关闭时避免单级数据纹理在非均匀循环中触发模糊 LOD
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap) // 设置水平方向环绕模式
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap) // 设置垂直方向环绕模式
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useMipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR) // 启用 mipmap 时走三线性过滤，关闭时直接双线性过滤
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR) // 放大采样固定使用双线性过滤
   // 只上传基础级，其余 mip 用 generateMipmap 生成完整链：
   // WE 的 TEXI 容器可能只存部分 mip 级（如 5000×3000 仅 5 级），
   // 不完整的 mip 链在 WebGL 下纹理不完整 → 采样恒黑。
-  const lv = levels[0]
+  const lv = levels[0] // 取第 0 级作为上传的基础图像数据
   if (lv.bitmap) {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, lv.bitmap)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, lv.bitmap) // 直接上传浏览器解码好的 ImageBitmap
   } else if (rg88 && lv.rgba) {
     // RGBA 解码（rgb=G, a=R）→ GL_RG 上传（原始 R,G；shader .r=原始R .g=原始G，与参考实现一致）
-    const n = lv.width * lv.height
-    const rg = new Uint8Array(n * 2)
+    const n = lv.width * lv.height // 计算像素总数
+    const rg = new Uint8Array(n * 2) // 分配 RG8 双通道紧凑缓冲
     for (let p = 0; p < n; p++) {
-      rg[p * 2] = lv.rgba[p * 4 + 3]
-      rg[p * 2 + 1] = lv.rgba[p * 4]
+      rg[p * 2] = lv.rgba[p * 4 + 3] // 写入原始 R 通道（解码后位于 alpha 位）
+      rg[p * 2 + 1] = lv.rgba[p * 4] // 写入原始 G 通道（解码后位于 rgb 位）
     }
     // [we-scene patch] RG8 每像素 2 字节，宽度为奇数时行长不是 4 的倍数；
     // 默认 UNPACK_ALIGNMENT=4 会让 GL 按 4 字节对齐算行距而读越界 →
     // INVALID_OPERATION、纹理留空（该遮罩采样恒黑，效果失真）。改为按字节对齐上传。
-    const prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, lv.width, lv.height, 0, gl.RG, gl.UNSIGNED_BYTE, rg)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign)
+    const prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT) // 保存当前像素解包对齐设置
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1) // 切换为 1 字节对齐以兼容奇数宽度的 RG8 纹理
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, lv.width, lv.height, 0, gl.RG, gl.UNSIGNED_BYTE, rg) // 上传 RG8 纹理数据到 GPU
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign) // 恢复原有像素解包对齐设置
   } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lv.width, lv.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, lv.rgba)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lv.width, lv.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, lv.rgba) // 上传标准 RGBA8 纹理数据
   }
-  gl.generateMipmap(gl.TEXTURE_2D)
-  return tex
+  if (useMipmap) gl.generateMipmap(gl.TEXTURE_2D) // 仅在启用 mipmap 时生成完整金字塔链
+  return tex // 返回上传完成的纹理对象
 }
 
 export { linkProgram, linkProgramParallel, compile, parseVec3Local }
@@ -336,22 +345,27 @@ export function compressedFormatFor(gl, format) {
  *
  * WE 的 R8 语义是 `vec4(1,1,1,r)`（形状在 R、rgb 补白）。过去我们把它烘成
  * RGBA（白 rgb + alpha=形状）再上传 = **4 倍显存**（全库 R8 2883MB → 721MB）。
- * 这里按 GL_R8/GL_RED 上传（1 B/px + generateMipmap），由消费端着色器做
+ * 这里按 GL_R8/GL_RED 上传（1 B/px），由消费端着色器做
  * `rgb = 1, alpha = .r` 的映射（粒子 shader 的 `u_albedoR8`）。
+ * @param {WebGL2RenderingContext} gl WebGL2 上下文。
+ * @param {Array<{ width: number, height: number, data: Uint8Array }>} levels 纹理层级数组（使用第 0 级单通道像素数据）。
+ * @param {{ wrap?: string, mipmap?: boolean } | null} [opts=null] 采样选项：wrap 指定环绕模式，mipmap 为 false 时禁用 mipmap 生成并改用 LINEAR 过滤。
+ * @returns {WebGLTexture} 创建完成的 R8 WebGL 纹理对象。
  */
 export function makeR8TextureMip(gl, levels, opts = null) {
-  const tex = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  const wrap = opts && opts.wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-  const lv = levels[0]
-  const prev = gl.getParameter(gl.UNPACK_ALIGNMENT)
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, lv.width, lv.height, 0, gl.RED, gl.UNSIGNED_BYTE, lv.data)
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, prev)
-  gl.generateMipmap(gl.TEXTURE_2D)
-  return tex
+  const tex = gl.createTexture() // 创建新的 WebGL 纹理句柄
+  gl.bindTexture(gl.TEXTURE_2D, tex) // 绑定纹理以便设置采样参数并上传单通道数据
+  const wrap = opts && opts.wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE // 按选项选择环绕模式，默认贴边裁剪
+  const useMipmap = !(opts && opts.mipmap === false) // 默认生成 mipmap；单级深度图/遮罩显式关闭以避免非均匀循环 LOD 爆炸
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap) // 设置水平方向环绕模式
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap) // 设置垂直方向环绕模式
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useMipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR) // 启用 mipmap 时走三线性过滤，关闭时直接双线性过滤
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR) // 放大采样固定使用双线性过滤
+  const lv = levels[0] // 取第 0 级单通道图像数据
+  const prev = gl.getParameter(gl.UNPACK_ALIGNMENT) // 保存当前像素解包对齐设置
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1) // 切换为 1 字节对齐以兼容任意宽度的 R8 纹理
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, lv.width, lv.height, 0, gl.RED, gl.UNSIGNED_BYTE, lv.data) // 上传单通道 R8 像素数据到 GPU
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, prev) // 恢复原有像素解包对齐设置
+  if (useMipmap) gl.generateMipmap(gl.TEXTURE_2D) // 仅在启用 mipmap 时生成完整金字塔链
+  return tex // 返回上传完成的纹理对象
 }
