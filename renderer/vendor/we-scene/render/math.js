@@ -412,27 +412,35 @@ export function buildCamera(scene, width, height, fit, alignX, alignY) {
     const fov = rc && rc.fov > 0 ? rc.fov : numField(general.fov, 50)
     const near = Math.max(numField(general.nearz, 0.01), 1e-4)
     const far = Math.max(numField(general.farz, 10000), near + 1)
-    let rEye, rCenter
+    let rEye, rCenter // 透视相机眼点与目标点
+    let rUp = upV // 透视相机上方向，默认继承 scene/runtimeCamera.up
     if (rc) {
-      rEye = rc.eye.slice()
+      rEye = rc.eye.slice() // 复制相机实体世界坐标
       // [we-scene patch 2026-09-28] 脚本直给的看向点（`setCameraTransforms({eye, center})`，
       // 见 scene-mount 的 refreshRuntimeCamera）：有 center 就用它，别再按 angles 推 ——
       // Free Cam 的自由视角没有「角度」这个概念，只有一对 eye/center。
-      const ctr = Array.isArray(rc.center) && rc.center.length >= 3 ? rc.center : null
+      const ctr = Array.isArray(rc.center) && rc.center.length >= 3 ? rc.center : null // 检查是否存在显式目标点
       if (ctr && ctr.every((v) => Number.isFinite(Number(v)))) {
-        rCenter = [Number(ctr[0]), Number(ctr[1]), Number(ctr[2])]
+        rCenter = [Number(ctr[0]), Number(ctr[1]), Number(ctr[2])] // 直接采用显式目标点
       } else {
-        // 零旋转看向 -z；按相机实体 angles（角度）旋转朝向。
-        let fwd = [0, 0, -1]
-        const ang = rc.angles || [0, 0, 0]
-        if (Number(ang[0]) || Number(ang[1])) fwd = rotateFwd(fwd, Number(ang[0]) || 0, Number(ang[1]) || 0)
-        rCenter = [rEye[0] + fwd[0], rEye[1] + fwd[1], rEye[2] + fwd[2]]
+        // 零旋转看向 -z；按相机实体 angles（弧度，Rz·Ry·Rx）旋转朝向与上方向。
+        const ang = rc.angles || [0, 0, 0] // 读取相机实体欧拉角（弧度）
+        const rx = Number(ang[0]) || 0 // X 轴旋转（弧度）
+        const ry = Number(ang[1]) || 0 // Y 轴旋转（弧度）
+        const rz = Number(ang[2]) || 0 // Z 轴旋转（弧度）
+        if (rx || ry || rz) {
+          const basis = cameraBasisFromAngles(rx, ry, rz) // 按 WE 节点旋转顺序计算前向与上方向
+          rCenter = [rEye[0] + basis.fwd[0], rEye[1] + basis.fwd[1], rEye[2] + basis.fwd[2]] // 由眼点沿前向推导目标点
+          if (!rcUp) rUp = basis.up // 未被相机路径覆盖 up 时同步采用旋转后的上方向
+        } else {
+          rCenter = [rEye[0], rEye[1], rEye[2] - 1] // 零旋转时默认看向 -Z
+        }
       }
     } else {
-      rEye = eyeV
-      rCenter = centerV
+      rEye = eyeV // 无相机实体时回落到顶层 scene.camera.eye
+      rCenter = centerV // 无相机实体时回落到顶层 scene.camera.center
     }
-    const view = mat4LookAt(rEye, rCenter, upV)
+    const view = mat4LookAt(rEye, rCenter, rUp) // 构建透视视图矩阵
     const projection = mat4Perspective(fov, aspect, near, far)
     return {
       view,
@@ -534,16 +542,23 @@ function parseVec(s) {
   return String(s).trim().split(/\s+/).map(Number)
 }
 
-// 相机实体 angles（角度，y-up 世界）旋转默认朝向 (0,0,-1)：先绕 Y 偏航、再绕 X 俯仰。
-function rotateFwd(fwd, pitchDeg, yawDeg) {
-  const toRad = Math.PI / 180
-  const yaw = yawDeg * toRad
-  let x = fwd[0] * Math.cos(yaw) + fwd[2] * Math.sin(yaw)
-  let z = -fwd[0] * Math.sin(yaw) + fwd[2] * Math.cos(yaw)
-  const pitch = pitchDeg * toRad
-  let y = fwd[1] * Math.cos(pitch) - z * Math.sin(pitch)
-  z = fwd[1] * Math.sin(pitch) + z * Math.cos(pitch)
-  return [x, y, z]
+/**
+ * 按 Wallpaper Engine 节点欧拉角约定（弧度，Rz·Ry·Rx）计算相机局部基向量。
+ *
+ * @param {number} rxRad - 绕 X 轴旋转角（弧度）
+ * @param {number} ryRad - 绕 Y 轴旋转角（弧度）
+ * @param {number} rzRad - 绕 Z 轴旋转角（弧度）
+ * @returns {{ fwd: number[], up: number[] }} 旋转后的前向向量（默认 -Z）与上方向向量（默认 +Y）
+ */
+function cameraBasisFromAngles(rxRad, ryRad, rzRad) {
+  const rotX = mat4RotateX(mat4Identity(), rxRad) // 构建绕 X 轴旋转矩阵
+  const rotY = mat4RotateY(mat4Identity(), ryRad) // 构建绕 Y 轴旋转矩阵
+  const rotZ = mat4RotateZ(mat4Identity(), rzRad) // 构建绕 Z 轴旋转矩阵
+  const rot = mat4Multiply(mat4Multiply(rotZ, rotY), rotX) // 按 WE 标准 ZYX 顺序合成 Rz * Ry * Rx
+  return {
+    fwd: [-rot[8], -rot[9], -rot[10]], // R * (0, 0, -1)^T 即列主序第 3 列取反
+    up: [rot[4], rot[5], rot[6]], // R * (0, 1, 0)^T 即列主序第 2 列
+  }
 }
 
 function normalize(v) {
