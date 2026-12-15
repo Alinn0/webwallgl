@@ -3511,6 +3511,9 @@ export function createRenderer(canvas, opts = {}) {
     puppetDrawFn(layer, mvp, {
       time,
       overrideTex: overrideTex || null,
+      // 透传图层合成混合模式（如 colorBlendMode=31/9/6 或 materialBlending='additive'），
+      // 避免黑底发光 puppet（如音频环）因未传 blending 退回 translucent 盖出整块黑方块。
+      blending: COLOR_BLEND_GL[layerCompositeBlendMode(layer.colorBlendMode, layer.materialBlending)] || null, // 解析 puppet 对应的 GL 混合模式（普通层返回 null，保持 translucent）
       ambient: layerColorAmbient(layer.lightingEnabled, sceneAmbient),
       // [we-scene patch 2026-09-28] 图层模型矩阵（3D 网格光照要它的旋转部分当法线矩阵）
       model: layerModel,
