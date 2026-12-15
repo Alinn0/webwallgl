@@ -1091,19 +1091,33 @@ function parseSkeleton(buf, dv, s) {
 // 单车的两个轮心落到 (1280,869)/(2569,873)（同一水平线、轮距 1289 = 1.63× 轮径、
 // 都在车架包围盒内）；不套这张表则两轮中心 (832,1111)/(1756,1470) Δy=359 且都在
 // 车架外。见 verify-attachments 的「静态姿势」节。
+/**
+ * 解析 MDLS 骨架节尾部的静态装配姿势表（`[3B][64N][9B][76N][1+4N]`）。
+ * 仅当尾部剩余字节足以容纳「静态姿势矩阵 + 9B 间隔 + 76N group2 + 1+4N 排列表」时才解析，
+ * 避免 1 骨无静态姿势模型在退化扫描时误把 group2 的 64B 矩阵当成静态姿势（如 貂蝉.pkg 头部错位）。
+ * @param {DataView} dv 整个 MDL 文件的 DataView。
+ * @param {{ recordsEnd: number, nextOff: number } | null} skel MDLS 骨架节解析结果。
+ * @param {number} boneCount 骨骼数量。
+ * @returns {{ local: Float32Array[], permutation: number[] | null, permutationIdentity: boolean, at: number } | null} 解析出的静态姿势对象，无静态姿势表时返回 null。
+ */
 function parseStaticPose(dv, skel, boneCount) {
-  if (!skel || boneCount <= 0) return null
-  if (!(skel.recordsEnd > 0 && skel.nextOff > skel.recordsEnd)) return null
-  const permBytes = 1 + 4 * boneCount
-  const group2Bytes = 76 * boneCount
-  const poseBytes = 64 * boneCount
+  if (!skel || boneCount <= 0) return null // 骨架缺失或无骨骼时直接返回 null
+  if (!(skel.recordsEnd > 0 && skel.nextOff > skel.recordsEnd)) return null // 骨架尾部区间非法时返回 null
+  const STATIC_POSE_SCAN_WINDOW = 32 // 退化扫描的最大前向偏移窗口（字节）
+  const GROUP2_GAP_BYTES = 9 // 静态姿势表与 group2 记录之间的固定间隔字节数
+  const GROUP2_RECORD_BYTES = 76 // 单骨 group2 记录长度（12B 头 + 64B 矩阵）
+  const POSE_MATRIX_BYTES = 64 // 单骨 4×4 浮点局部矩阵字节数
+  const permBytes = 1 + 4 * boneCount // 尾部排列表字节数（u8 标志 + N×u32）
+  const group2Bytes = GROUP2_RECORD_BYTES * boneCount // 全部骨骼的 group2 区域字节数
+  const poseBytes = POSE_MATRIX_BYTES * boneCount // 全部骨骼的静态姿势矩阵字节数
   // 先按结构算：尾部 = [3B][64N][9B][76N][1+4N]
-  const candidates = []
-  const byLayout = skel.nextOff - permBytes - group2Bytes - 9 - poseBytes
-  if (byLayout >= skel.recordsEnd) candidates.push(byLayout)
-  // 再退化扫描：记录结束后的前 32 字节里找「N 个连续合法 64B 矩阵」
-  for (let off = skel.recordsEnd; off < Math.min(skel.recordsEnd + 32, skel.nextOff - poseBytes); off++) {
-    if (!candidates.includes(off)) candidates.push(off)
+  const maxPoseStart = skel.nextOff - permBytes - group2Bytes - GROUP2_GAP_BYTES - poseBytes // 静态姿势区允许的最大起始偏移（必须为后续 group2 与排列表留足空间）
+  if (maxPoseStart < skel.recordsEnd) return null // 尾部字节不足以同时容纳静态姿势与 group2，说明该模型无静态姿势表
+  const candidates = [maxPoseStart] // 优先校验精确布局算出的起始偏移
+  // 再退化扫描：仅在记录结束到 maxPoseStart 之间（最多前 32 字节）查找，严禁越界滑入 group2
+  const scanLimit = Math.min(skel.recordsEnd + STATIC_POSE_SCAN_WINDOW, maxPoseStart + 1) // 计算安全的退化扫描上界
+  for (let off = skel.recordsEnd; off < scanLimit; off++) {
+    if (!candidates.includes(off)) candidates.push(off) // 追加未重复的候选起始偏移
   }
   const okMatrix = (m) => {
     if (!(Number.isFinite(m[12]) && Number.isFinite(m[13]))) return false
