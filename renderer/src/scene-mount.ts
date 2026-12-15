@@ -2794,11 +2794,17 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
           const m0 = (entry
             ? null
             : tex.decodeMipLevel(parsedTex, baseLevel)) as { width: number; height: number; rgba?: Uint8Array; png?: unknown; image?: unknown; video?: unknown; level?: number } | null;
+          // 单级 R8/RG88 数据纹理（如 depthparallax 深度图、不透明度/流场遮罩）在 .tex 中本就不含 mipmap：
+          // 强行 generateMipmap 会让深度视差的非均匀循环采样在边缘触发偏导数爆炸并落入模糊 mip 层。
+          const TEX_FORMAT_R8 = 9; // WE .tex 格式枚举：单通道 R8 纹理
+          const sourceMipCount = parsedTex?.images?.[0]?.length || 1; // 原始 .tex 容器中第一张图携带的 mip 层数
+          const singleMipDataTex = (Number(parsedTex?.format) === TEX_FORMAT_R8 || rg88) && sourceMipCount <= 1; // 仅对单级 R8/RG88 数据纹理禁用额外 mipmap 生成
+          const mipUploadOpts = singleMipDataTex ? { mipmap: false } : null; // 构造传给上传函数的采样选项
           // R8 直传（1 B/px）：格式 9、非 LUT、非跳过项、开关未关（内嵌 PNG/JPEG/视频除外）
           const r8Native =
             !entry &&
             texR8On &&
-            Number(parsedTex?.format) === 9 &&
+            Number(parsedTex?.format) === TEX_FORMAT_R8 &&
             !rawSkip &&
             !(Number(parsedTex?.flags) & 0x40) &&
             m0 != null &&
@@ -2808,7 +2814,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             // 「多级 + 内嵌」的罕见组合保守起见不缩放）
             const m00 = tex.decodeMip0(parsedTex) as { width: number; height: number; rgba: Uint8Array };
             entry = {
-              glTex: rnd.makeTextureMip(renderer.gl, [m00], rg88),
+              glTex: rnd.makeTextureMip(renderer.gl, [m00], rg88, mipUploadOpts), // 上传基础级纹理，单级数据纹理关闭 mipmap
               width: m00.width,
               height: m00.height,
               rg88,
@@ -2816,7 +2822,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             };
             mem.cpuDecoded += m00.rgba.byteLength;
           } else if (!entry && r8Native && m0) {
-            // [we-scene patch 2026-09-20] **R8 直传**（1 B/px + generateMipmap）：
+            // [we-scene patch 2026-09-20] **R8 直传**（1 B/px，按原始 mip 层数决定是否生成 mipmap）：
             // 从解码像素取 R 通道（解码器把 fileR 铺进 rgb、alpha 恒 255），
             // 由消费端着色器做 WE 语义映射（粒子 shader 的 u_albedoR8）。
             const a0 = m0 as { width: number; height: number; rgba: Uint8Array };
@@ -2824,7 +2830,7 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             const r8 = new Uint8Array(n);
             for (let i = 0; i < n; i++) r8[i] = a0.rgba[i * 4];
             entry = {
-              glTex: rnd.makeR8TextureMip(renderer.gl, [{ width: a0.width, height: a0.height, data: r8 }]),
+              glTex: rnd.makeR8TextureMip(renderer.gl, [{ width: a0.width, height: a0.height, data: r8 }], mipUploadOpts), // 单通道直传，单级 R8 关闭 mipmap 生成
               width: a0.width,
               height: a0.height,
               rg88: false,
@@ -2873,8 +2879,8 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
             const albedoLike = ptex.rgbaLooksLikeAlbedo(m0r.rgba);
             entry = {
               glTex: bmp
-                ? rnd.makeTexture(renderer.gl, null, 0, 0, bmp)
-                : rnd.makeTextureMip(renderer.gl, [shrunk], rg88),
+                ? rnd.makeTexture(renderer.gl, null, 0, 0, bmp) // 已走浏览器缩放的不透明彩图直接上传 ImageBitmap
+                : rnd.makeTextureMip(renderer.gl, [shrunk], rg88, mipUploadOpts), // 上传解码纹理，单级 R8/RG88 数据纹理关闭 mipmap
               width: shrunk.width,
               height: shrunk.height,
               rg88: bmp ? false : rg88,

@@ -292,6 +292,7 @@ export function layerCompositeBlendMode(colorBlendMode, materialBlending) {
  * 纯函数，verify-fx-chain-clear 直接跑数值回归。
  */
 const NEUTRAL_RGB = [1, 1, 1] // 不应用图层 color 染色时的中性白 RGB
+const PARALLAX_UV_CENTER = 0.5 // 视差 UV 中心点（鼠标静止或无视差时 g_ParallaxPosition 的基准位置）
 
 /**
  * 返回图层参与底图着色的有效 RGB 乘色。
@@ -302,6 +303,33 @@ const NEUTRAL_RGB = [1, 1, 1] // 不应用图层 color 染色时的中性白 RGB
 export function effectiveLayerColor(layer) {
   if (!layer || layer.ignoreLayerColor || !Array.isArray(layer.color)) return NEUTRAL_RGB // 忽略层色或缺少颜色数组时返回中性白
   return [layer.color[0] ?? 1, layer.color[1] ?? 1, layer.color[2] ?? 1] // 返回图层自身 RGB 颜色分量
+}
+
+/**
+ * 计算传给 shader uniform `g_ParallaxPosition` 的归一化视差坐标（[0, 1]）。
+ * 将平滑后的鼠标视差状态围绕中心点按 `cameraparallaxmouseinfluence` 缩放，
+ * 与 Wallpaper Engine 桌面视差在低 mouseinfluence 场景下的实际位移幅度对齐。
+ * @param {{ sx?: number, sy?: number } | null} state 平滑后的鼠标视差状态（legacy 为 [-1, 1]，mirage 为 [0, 1]）。
+ * @param {{ active?: boolean, mode?: string, influence?: number } | null} ctx 当前帧的视差上下文。
+ * @returns {[number, number]} 归一化后的 `[x, y]` 视差位置。
+ */
+export function parallaxPositionOf(state, ctx) {
+  if (!ctx || !ctx.active) return [PARALLAX_UV_CENTER, PARALLAX_UV_CENTER] // 未启用视差时固定返回中心点 (0.5, 0.5)
+  const influence = typeof ctx.influence === 'number' && Number.isFinite(ctx.influence) ? ctx.influence : 1 // 读取鼠标影响系数，非法值回退为 1
+  if (ctx.mode === 'mirage') {
+    const sx = state && Number.isFinite(state.sx) ? state.sx : PARALLAX_UV_CENTER // 读取 mirage 模式水平平滑值，缺失时回退中心
+    const sy = state && Number.isFinite(state.sy) ? state.sy : PARALLAX_UV_CENTER // 读取 mirage 模式垂直平滑值，缺失时回退中心
+    return [
+      PARALLAX_UV_CENTER + (sx - PARALLAX_UV_CENTER) * influence, // 以 0.5 为中心按 mouseinfluence 缩放水平视差位置
+      PARALLAX_UV_CENTER + (sy - PARALLAX_UV_CENTER) * influence, // 以 0.5 为中心按 mouseinfluence 缩放垂直视差位置
+    ]
+  }
+  const sx = state && Number.isFinite(state.sx) ? state.sx : 0 // 读取 legacy 模式水平平滑值（[-1, 1]），缺失时回退 0
+  const sy = state && Number.isFinite(state.sy) ? state.sy : 0 // 读取 legacy 模式垂直平滑值（[-1, 1]），缺失时回退 0
+  return [
+    PARALLAX_UV_CENTER + sx * PARALLAX_UV_CENTER * influence, // 映射 [-1, 1] 到以 0.5 为中心的水平视差位置并乘 mouseinfluence
+    PARALLAX_UV_CENTER + sy * PARALLAX_UV_CENTER * influence, // 映射 [-1, 1] 到以 0.5 为中心的垂直视差位置并乘 mouseinfluence
+  ]
 }
 
 export function effectPassNeedsClear(hasTarget, blendMode, targetIsPong, firstPongWrite) {
@@ -1642,6 +1670,7 @@ export function createRenderer(canvas, opts = {}) {
     mode: parallaxFormula,
     mx: 0, my: 0, amount: 0, cx: 0, cy: 0,
     lx: 0, ly: 0,
+    influence: 1, // 当前帧的 cameraparallaxmouseinfluence，供 g_ParallaxPosition 缩放使用
     active: false,
   }
   let lastParallaxTime = 0
@@ -1962,11 +1991,11 @@ export function createRenderer(canvas, opts = {}) {
     // 按 WE 语义 xy 放位置、z 放按键状态。
     setVal(uni, 'g_PointerState', (l) => gl.uniform4f(l, pu, pv, p && p.leftDown ? 1 : 0, 0))
     // g_ParallaxPosition：3088030303/shadow.vert 用 `g_PointerPosition -
-    // g_ParallaxPosition` 求「指针相对平滑视差位置的偏移」，故喂**平滑后**的指针。
-    // g_ParallaxPosition 要 [0,1]：mirage 状态本身就是；legacy 从 [-1,1] 换回。
+    // g_ParallaxPosition` 求「指针相对平滑视差位置的偏移」，depthparallax.vert 拿它
+    // 驱动视差位移；按 cameraparallaxmouseinfluence 围绕中心点 0.5 缩放。
     setVal(uni, 'g_ParallaxPosition', (l) => {
-      if (parallaxCtx.mode === 'mirage') gl.uniform2f(l, parallaxState.sx, parallaxState.sy)
-      else gl.uniform2f(l, parallaxState.sx * 0.5 + 0.5, parallaxState.sy * 0.5 + 0.5)
+      const [px, py] = parallaxPositionOf(parallaxState, parallaxCtx) // 按当前模式与 mouseinfluence 计算缩放后的视差位置
+      gl.uniform2f(l, px, py) // 上传 g_ParallaxPosition 给当前着色器程序
     })
     // g_Frametime：cursorripple_apply_force.frag 的 `timeAmt = g_Frametime / 0.02`
     // 是冲量的时间归一因子。不绑定则恒为 0 → 注入零力，水波**完全不动**且无报错。
@@ -4013,9 +4042,11 @@ export function createRenderer(canvas, opts = {}) {
         parallaxCtx.my = 0
         parallaxCtx.amount = 0
       }
+      parallaxCtx.influence = influence // 同步本帧鼠标影响系数，供 g_ParallaxPosition 围绕 0.5 缩放
       parallaxCtx.active = true
     } else {
       parallaxCtx.active = false
+      parallaxCtx.influence = 0 // 关闭视差时将鼠标影响系数归零
       parallaxCtx.lx = 0
       parallaxCtx.ly = 0
     }
