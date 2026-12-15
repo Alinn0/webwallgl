@@ -839,47 +839,61 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
        * 逐条绘制路径去折必然漏（实测先在 color4 折：`gl.uniform4f` 下发的颜色元组两臂
        * 完全一致，材质色一个都没出现）。图层字段是所有路径的公共输入，一处即可。
        */
+      /**
+       * 把 `generic4` / `genericimage*` 材质常量 color/alpha/brightness **烘进图层自身字段**
+       * （保留基准值供热更重折），并按官方 `#ifndef VERSION` 语义标记 `genericimage*` v1
+       * 不消费图层 `color`（避免旧版材质被 `scene.json` 残留颜色整片染色）。
+       * @param layer 待装配的场景图层对象。
+       * @param material 图层绑定的材质 JSON 文档。
+       * @returns 无返回值（就地更新 `layer.ignoreLayerColor` / `layer.matTint` / `layer.tintBase`）。
+       */
       const attachBuiltinMatTint = (layer: any, material: any) => {
-        if (hooksOn() && (globalThis as any).__noBuiltinMatTint) return;
-        if (!layer || layer.matTint) return;
-        const pass0 = material && material.passes && material.passes[0];
-        if (!pass0) return;
-        const cv = pass0.constantshadervalues;
-        if (!cv || typeof cv !== "object") return;
-        const sh = String(pass0.shader || "");
+        if (hooksOn() && (globalThis as any).__noBuiltinMatTint) return; // 诊断对比开关开启时跳过内置材质着色处理
+        if (!layer || layer.matTint) return; // 图层缺失或已挂载过材质着色时直接返回
+        const pass0 = material && material.passes && material.passes[0]; // 读取材质的首个渲染 pass 定义
+        if (!pass0) return; // 材质不含任何 pass 时直接返回
+        const sh = String(pass0.shader || ""); // 读取首个 pass 声明的着色器名称
         // 哪条分支由材质的 `combos.version` 选（官方 genericimage* 里是
         // `#ifndef VERSION` 旧分支 / `#else` g_Color4 新分支；WE 自带内置材质模板写的是
         // `"combos": {"version": 2}`，即**只有写了 version:2 才走 g_Color4**）。
         // 全库内置 albedo 材质 pass：无 version 的 2623 个、version=2 的 1334 个 ——
         // 也就是多数壁纸在 WE 里走的是「材质 Brightness/Alpha 生效」那条。
-        let ver: number | null = null;
+        const GENERIC_IMAGE_V2_VERSION = 2; // WE genericimage* 启用 g_Color4（消费图层 color）的最低版本号
+        let ver: number | null = null; // 材质 combos 中声明的 version 数值（缺省为 null）
         for (const k of Object.keys((pass0 as any).combos || {})) {
-          if (k.toLowerCase() === "version") ver = Number((pass0 as any).combos[k]);
+          if (k.toLowerCase() === "version") ver = Number((pass0 as any).combos[k]); // 大小写不敏感读取 version combo
         }
+        const v1 = ver === null || ver < GENERIC_IMAGE_V2_VERSION; // 判断是否落入 `#ifndef VERSION` 旧分支
+        // 官方 genericimage / genericimage2 / genericimage3 的 v1 分支只乘 g_Brightness / g_UserAlpha，
+        // 不读 g_Color4（也不乘图层 color）；纯色层（solid）除外，避免影响 solidlayer。
+        if (!layer.solid && v1 && /^genericimage[123]?$/i.test(sh)) {
+          layer.ignoreLayerColor = true; // 标记渲染侧忽略图层自身的 color 染色，对齐 WE 原生 v1 行为
+        }
+        const cv = pass0.constantshadervalues; // 读取材质常量表（用于后续折叠 alpha/brightness/color 常量）
+        if (!cv || typeof cv !== "object") return; // 材质未声明常量表时无需继续折叠材质常量
         // 可折的槽位按 shader 分：
         //  · generic4：color/alpha/brightness **无条件**生效（该 shader 根本没有 g_Color4 分支）
         //  · genericimage / genericimage2 / genericimage3 的 **v1**（无 version 或 <2）：
         //    只有 alpha/brightness（旧分支就是这么乘的），且这类 shader 没有 color 载体；
         //    version>=2 走 g_Color4（层色×亮度），材质这两个常量不生效 → 不能折（会双重相乘）
-        const v1 = ver === null || ver < 2;
-        let allow: string[] = [];
-        if (sh === "generic4") allow = ["color", "alpha", "brightness"];
-        else if (v1 && /^generic(image)?[123]?$/i.test(sh)) allow = ["alpha", "brightness"];
-        if (!allow.length) return;
-        const nodes: Record<string, unknown> = {};
+        let allow: string[] = []; // 本 shader 允许从材质常量折叠的字段白名单
+        if (sh === "generic4") allow = ["color", "alpha", "brightness"]; // generic4 无条件消费三项材质常量
+        else if (v1 && /^generic(image)?[123]?$/i.test(sh)) allow = ["alpha", "brightness"]; // v1 仅折叠 alpha 与 brightness
+        if (!allow.length) return; // 非受控 shader 或 v2 分支时无需折叠
+        const nodes: Record<string, unknown> = {}; // 收集匹配白名单的原始材质常量节点
         for (const [k, v] of Object.entries(cv)) {
-          const kl = k.toLowerCase();
-          if (allow.includes(kl)) nodes[kl] = v;
+          const kl = k.toLowerCase(); // 统一转小写以匹配白名单键名
+          if (allow.includes(kl)) nodes[kl] = v; // 保留节点引用以支持后续用户属性热更新
         }
-        if (!Object.keys(nodes).length) return;
+        if (!Object.keys(nodes).length) return; // 未命中任何有效材质常量时直接返回
         // 基准值只记一次（重折时从这里出发，避免反复相乘）
         layer.tintBase = {
-          color: [(layer.color?.[0] ?? 1), (layer.color?.[1] ?? 1), (layer.color?.[2] ?? 1)],
-          alpha: layer.alpha === undefined ? 1 : layer.alpha,
-          brightness: layer.brightness === undefined ? 1 : layer.brightness,
+          color: [(layer.color?.[0] ?? 1), (layer.color?.[1] ?? 1), (layer.color?.[2] ?? 1)], // 记录图层原始 RGB 基准色
+          alpha: layer.alpha === undefined ? 1 : layer.alpha, // 记录图层原始透明度基准值
+          brightness: layer.brightness === undefined ? 1 : layer.brightness, // 记录图层原始亮度基准值
         };
-        layer.matTint = nodes;
-        applyBuiltinMatTint(layer);
+        layer.matTint = nodes; // 挂载材质常量节点供后续热更重算
+        applyBuiltinMatTint(layer); // 立即按当前材质常量执行一次基准折叠
       };
       /** 按当前材质常量值重算图层字段（装配期一次 + 每次热更） */
       const applyBuiltinMatTint = (layer: any) => {
@@ -4916,10 +4930,11 @@ export function mountScene(rt: Runtime, cfg: WallpaperConfig) {
                   // [we-scene patch] 真 3D 网格 LIGHTING 材质乘场景环境光
                   //（o.ambient，未开光照时是 [1,1,1]）。**着色器光照接管时不再乘**
                   //：环境光已经作为 u_lightBase 进了片元，乘两遍会把背光面压到 0.36×。
-                  layer.color[0] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[0] ?? 1)),
-                  layer.color[1] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[1] ?? 1)),
-                  layer.color[2] * layer.brightness * (shaderLit ? 1 : (o.ambient?.[2] ?? 1)),
-                  layer.alpha,
+                  // genericimage* v1 不消费图层 color 时以中性白 1 替代。
+                  (layer.ignoreLayerColor ? 1 : layer.color[0]) * layer.brightness * (shaderLit ? 1 : (o.ambient?.[0] ?? 1)), // 计算 R 通道最终乘色
+                  (layer.ignoreLayerColor ? 1 : layer.color[1]) * layer.brightness * (shaderLit ? 1 : (o.ambient?.[1] ?? 1)), // 计算 G 通道最终乘色
+                  (layer.ignoreLayerColor ? 1 : layer.color[2]) * layer.brightness * (shaderLit ? 1 : (o.ambient?.[2] ?? 1)), // 计算 B 通道最终乘色
+                  layer.alpha, // 保持图层透明度不变
                 ],
               },
               (item.followName && layer.textureName && textures.get(layer.textureName)) || item.tex,
