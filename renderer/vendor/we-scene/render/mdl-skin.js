@@ -254,6 +254,42 @@ export function computeBoneAlphas(mdl, time, animLayers) {
 // WE 的 thisLayer.setBoneTransform() 语义按全库 4 处调用点实测为**绝对覆盖**而非累加
 // （脚本每帧从 dragStart 重算绝对位置再写入；累加会让骨骼瞬间飞走）。
 // 覆写写在 composeTRS **之前**，这样子骨会经下面的父链传播自动跟随。
+const STATIC_CLIP_EPS = 1e-6 // 判定关键帧静止的浮点容差
+const TRS_CHANNEL_COUNT = 9 // 单帧 TRS 关键帧的分量数（tx,ty,tz,rx,ry,rz,sx,sy,sz）
+
+/**
+ * 判断一条骨骼动画片段是否全程完全静止（所有轨道的关键帧与首帧一致且不含透明度曲线）。
+ * 用于避免在 `scene.json` 未声明 `animationlayers` 时，自动播放编辑器残留的静止空片段
+ * 而引入错误的恒定偏移（如 `貂蝉.pkg` 躯干相对头部偏移 +29.9px / +7.8px）。
+ * @param {{ tracks?: Array<{ frameCount?: number, keyframes?: Float32Array }>, hasAlpha?: boolean, _isStatic?: boolean } | null} anim 解析后的动画片段对象。
+ * @returns {boolean} 全程无变化返回 true，存在动画变化返回 false。
+ */
+export function isStaticAnimClip(anim) {
+  if (!anim) return true // 空片段视为静止
+  if (typeof anim._isStatic === 'boolean') return anim._isStatic // 命中缓存直接返回，避免逐帧重复扫描
+  if (anim.hasAlpha) {
+    anim._isStatic = false // 带不透明度包络曲线的片段属于有效动态片段
+    return false
+  }
+  const tracks = anim.tracks || [] // 读取所有骨骼轨道列表
+  for (let ti = 0; ti < tracks.length; ti++) {
+    const tr = tracks[ti] // 取当前骨骼轨道
+    if (!tr || !tr.keyframes || tr.frameCount <= 1) continue // 单帧或空轨道不构成动态变化
+    const kf = tr.keyframes // 取扁平化关键帧数组（frameCount × 9）
+    for (let f = 1; f < tr.frameCount; f++) {
+      const base = f * TRS_CHANNEL_COUNT // 计算第 f 帧的起始下标
+      for (let k = 0; k < TRS_CHANNEL_COUNT; k++) {
+        if (Math.abs(kf[base + k] - kf[k]) > STATIC_CLIP_EPS) {
+          anim._isStatic = false // 任意分量相对首帧有变化即判定为动态片段
+          return false
+        }
+      }
+    }
+  }
+  anim._isStatic = true // 全部轨道所有帧与首帧完全一致，缓存并判定为静止片段
+  return true
+}
+
 export function computeSkinMatrices(mdl, time, animLayers, boneOverrides) {
   const bones = mdl.bones
   const count = bones.length
@@ -312,17 +348,19 @@ export function computeSkinMatrices(mdl, time, animLayers, boneOverrides) {
 
   let identityEarlyOut = false
   if (layers.length === 0 && !hadExplicitLayers) {
-    const a = mdl.animations[0]
+    const a = mdl.animations[0] // 取首个内置动画作为无 animationlayers 场景的兜底候选
     // [we-scene patch] 无动画但有脚本覆写时**不能早退**：全库 3 个骨骼拖拽壁纸
     // （2998757800 / 3790261114 / 3790389413）的主 puppet 动画数都是 0，
     // 早退会让 draw() 走 identitySkin，覆写永远不生效。
     // 此时 layers 保持为空，下面每根骨 touched=false → 取绑定姿势，再叠覆写。
-    if (!a) {
+    // 若内置 animations[0] 全程静止（编辑器残留空片段）且场景未显式挂 animationlayers，
+    // 不应自动播放，以免给骨骼叠上无意义的恒定偏移（如 貂蝉.pkg 躯干错位）。
+    if (!a || isStaticAnimClip(a)) {
       // 有静态装配姿势时**不能**早退：蒙皮矩阵 = 静态姿势世界链 · invBindWorld ≠ 单位，
       // 早退会让 draw 用 identitySkin 把散件原样画出来（就是本函数要修的病）。
-      identityEarlyOut = !hasOverride && !useStaticPose && !editPose
+      identityEarlyOut = !hasOverride && !useStaticPose && !editPose // 无覆写/静态姿势/编辑姿势时保持绑定姿势早退
     } else {
-      layers.push({ anim: a, additive: false, blend: 1, rate: 1 })
+      layers.push({ anim: a, additive: false, blend: 1, rate: 1 }) // 仅对真正有动态变化的兜底动画自动播放
     }
   }
 
